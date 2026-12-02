@@ -1,3 +1,5 @@
+import base64
+import binascii
 import os
 import re
 import json
@@ -15,6 +17,49 @@ except ImportError:
     pass
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 4_000_000
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_SPEECH_CHARS = 500
+MAX_SPEECH_BYTES = 4_000_000
+SPEECH_MODEL = "gemini-3.8-flash-tts"
+SPEECH_VOICES = {
+    "Kore": "كوري",
+    "Aoede": "أويدي",
+    "Despina": "ديسبينا",
+    "Sulafat": "سولافات",
+    "Charon": "كارون",
+    "Fenrir": "فنرير",
+    "Orus": "أوروس",
+    "Puck": "باك",
+}
+app.jinja_env.globals.update(speech_voices=SPEECH_VOICES, max_speech_chars=MAX_SPEECH_CHARS)
+IMAGE_SIGNATURES = {
+    "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+    "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+    "image/webp": lambda data: data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+}
+
+
+def get_image_part(image):
+    if not isinstance(image, dict):
+        raise ValueError("بيانات الصورة غير صالحة.")
+    mime = image.get("mime_type")
+    if not isinstance(mime, str) or mime not in IMAGE_SIGNATURES:
+        raise ValueError("استخدم صورة بصيغة JPEG أو PNG أو WebP.")
+    encoded = image.get("data")
+    if not isinstance(encoded, str):
+        raise ValueError("بيانات الصورة غير صالحة.")
+    if len(encoded) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
+        raise ValueError("الحد الأقصى لحجم الصورة 2 ميبيبايت.")
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("بيانات الصورة غير صالحة.") from None
+    if len(decoded) > MAX_IMAGE_BYTES:
+        raise ValueError("الحد الأقصى لحجم الصورة 2 ميبيبايت.")
+    if not IMAGE_SIGNATURES[mime](decoded):
+        raise ValueError("محتوى الصورة لا يطابق الصيغة المحددة.")
+    return {"inline_data": {"mime_type": mime, "data": encoded}}
 
 # ==========================================
 # 1. إعدادات الأمان ومعدل الطلبات (Rate Limiting)
@@ -92,8 +137,16 @@ def validate_and_sanitize_payload(data):
         return None, "نص السؤال غير صالح."
 
     question = question.strip()
+    image_part = None
+    if data.get("image") is not None:
+        try:
+            image_part = get_image_part(data["image"])
+        except ValueError as error:
+            return None, str(error)
     if not question:
-        return None, "يرجى كتابة سؤال قبل الإرسال."
+        if image_part is None:
+            return None, "يرجى كتابة سؤال أو إرفاق صورة قبل الإرسال."
+        question = "صف هذه الصورة واشرح ما يظهر فيها."
 
     if len(question) > 5000:
         return None, "نص السؤال طويل جداً (الحد الأقصى 5000 حرف)."
@@ -123,7 +176,10 @@ def validate_and_sanitize_payload(data):
             "parts": [{"text": text[:4000]}]
         })
 
-    return (question, clean_history), None
+    user_parts = [{"text": question}]
+    if image_part is not None:
+        user_parts.append(image_part)
+    return clean_history + [{"role": "user", "parts": user_parts}], None
 
 # ==========================================
 # 4. الواجهة الأمامية (Desktop & Mobile Optimized)
@@ -132,7 +188,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
   <title>Amro AI CHAT | المساعد الذكي</title>
   
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -197,6 +253,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       height: 100%;
       height: 100vh;
       height: 100dvh;
+      height: var(--keyboard-viewport-height, 100dvh);
       width: 100%;
       background: var(--bg-main);
       color: var(--text-main);
@@ -226,8 +283,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     .sidebar.collapsed {
-      width: 0 !important;
-      border-left: none !important;
+      width: 0;
+      border-left: 0;
       visibility: hidden;
       pointer-events: none;
     }
@@ -468,11 +525,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       padding: 8px 12px;
       border-top: 1px solid var(--border-color);
       display: flex;
-      justify-content: space-between;
-      align-items: center;
+      flex-direction: column;
+      gap: 6px;
       font-size: 10.5px;
       color: var(--text-muted);
       flex-shrink: 0;
+    }
+    .sidebar-footer-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
     }
     .clear-all-notes-btn {
       background: none;
@@ -493,26 +555,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       flex: 1 1 0%;
       min-width: 0;
       height: 100%;
-      height: 100vh;
-      height: 100dvh;
       display: flex;
       flex-direction: column;
       overflow: hidden;
       position: relative;
+      padding-left: env(safe-area-inset-left);
+      padding-right: env(safe-area-inset-right);
     }
 
     header {
       background: #ffffff;
       border-bottom: 1px solid var(--border-color);
-      padding: 7px 18px;
+      padding: calc(7px + env(safe-area-inset-top)) 18px 7px;
       display: flex;
+      gap: 8px;
       justify-content: space-between;
       align-items: center;
       box-shadow: 0 1px 3px rgba(0,0,0,0.02);
       z-index: 10;
       flex-shrink: 0;
-      height: 48px;
+      min-height: calc(48px + env(safe-area-inset-top));
     }
+
+    .header-right { flex-shrink: 0; }
+    .header-left { min-width: 0; }
 
     .header-right, .header-left {
       display: flex;
@@ -529,9 +595,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-size: 11.5px;
       font-weight: 700;
       cursor: pointer;
-      display: flex;
-      align-items: center;
-      gap: 5px;
+      display: grid;
+      place-items: center;
+      min-width: 36px;
+      min-height: 34px;
+    }
+    .menu-toggle-icon {
+      display: block;
+      width: 16px;
+      height: 2px;
+      border-radius: 2px;
+      background: currentColor;
+      box-shadow: 0 -5px currentColor, 0 5px currentColor;
     }
     .menu-toggle-btn:hover { background: #e2e8f0; }
 
@@ -552,6 +627,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 4px;
+      min-width: 0;
+    }
+    .status-badge span {
+      overflow: hidden;
+      text-overflow: ellipsis;
       white-space: nowrap;
     }
     .status-badge.streaming {
@@ -573,7 +653,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      padding: 12px 18px;
+      padding: 12px 18px calc(12px + env(safe-area-inset-bottom));
       overflow: hidden;
     }
 
@@ -654,6 +734,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       color: #334155;
       margin-bottom: 5px;
     }
+    .welcome-back {
+      color: #475569;
+      font-size: 13px;
+      padding: 6px 10px;
+      text-align: center;
+    }
+    .retry-message { width: fit-content; margin-top: 8px; }
     .welcome-card .welcome-hint {
       font-size: 11.5px;
       color: #64748b;
@@ -697,7 +784,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
 
-    .msg-content { line-height: 1.68; font-size: 13.5px; }
+    .msg-content { line-height: 1.68; font-size: 13.5px; overflow-wrap: anywhere; }
+    .msg-content img { max-width: 100%; height: auto; }
+    .msg-content pre { max-width: 100%; overflow-x: auto; }
+    .message-table { max-width: 100%; overflow-x: auto; }
     .msg-content p { margin-bottom: 6px; }
     .msg-content p:last-child { margin-bottom: 0; }
     .msg-content h1, .msg-content h2, .msg-content h3 { color: #0f172a; margin: 10px 0 5px 0; font-weight: 800; }
@@ -793,6 +883,43 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .msg-btn:hover { background: #e2e8f0; color: #0f172a; }
     .msg-btn.copied { background: #dcfce7; color: #15803d; border-color: #86efac; }
 
+    .media-controls, .image-preview, .speech-settings {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .media-controls { gap: 4px 8px; font-size: 12px; color: #475569; }
+    .media-controls details, .speech-settings label { min-width: 0; max-width: 100%; }
+    .media-controls summary { cursor: pointer; }
+    .speech-settings { max-height: 30vh; max-height: 30dvh; overflow-y: auto; }
+    .image-preview { flex-wrap: nowrap; }
+    .image-preview span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .image-preview button { flex-shrink: 0; }
+    .image-preview[hidden], .media-controls [hidden] { display: none; }
+    .image-preview img, .message-image {
+      display: block;
+      object-fit: contain;
+      border-radius: 8px;
+      max-width: 100%;
+    }
+    .image-preview img { width: 48px; height: 48px; }
+    .image-preview span { overflow-wrap: anywhere; }
+    .message-image { max-height: min(232px, 38vh); margin-bottom: 6px; }
+    .image-label { overflow-wrap: anywhere; }
+    .image-label { display: block; color: inherit; font-size: 11px; margin-bottom: 4px; }
+    .speech-settings {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      background: white;
+    }
+    .speech-settings label { display: flex; align-items: center; gap: 4px; }
+    .speech-settings select { max-width: min(210px, 60vw); }
+    .speech-settings input { width: 78px; }
+    textarea#questionInput { min-width: 0; }
+
     /* حقل الإدخال المدمج والخفيف */
     .input-section {
       background: #ffffff;
@@ -813,7 +940,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       outline: none;
       resize: none;
       font-size: 13.5px;
-      max-height: 110px;
+      max-height: min(110px, 25vh);
+      max-height: min(110px, 25dvh);
       min-height: 38px;
       line-height: 1.5;
       color: var(--text-main);
@@ -889,7 +1017,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       max-width: 420px;
       border-radius: var(--radius-md);
       box-shadow: 0 10px 25px rgba(0,0,0,0.18);
-      overflow: hidden;
+      max-height: 100%;
+      overflow-y: auto;
       animation: modalPop 0.2s ease-out;
       border: 1px solid var(--border-color);
     }
@@ -984,37 +1113,60 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     /* ============================================================
        قواعد التجاوب المخصصة للهواتف
     ============================================================ */
-    @media (max-width: 768px) {
-      .sidebar {
+    @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) {
+      .sidebar, .sidebar.collapsed {
         position: fixed;
         top: 0;
         bottom: 0;
         right: 0;
         width: 82%;
         max-width: 300px;
+        border-left: 1px solid var(--border-color);
+        pointer-events: auto;
         transform: translateX(100%);
+        visibility: hidden;
+        padding-right: env(safe-area-inset-right);
+        padding-top: env(safe-area-inset-top);
+        padding-bottom: env(safe-area-inset-bottom);
+        transition: transform 0.24s ease;
         box-shadow: -4px 0 20px rgba(0,0,0,0.15);
       }
-      .sidebar.open { transform: translateX(0); }
+      .sidebar.open { transform: translateX(0); visibility: visible; }
       .close-sidebar-btn { display: inline-block; }
       .backdrop-overlay.show { display: block; }
 
       header {
-        padding: 7px 12px;
-        height: 46px;
+        padding: calc(3px + env(safe-area-inset-top)) 10px 3px;
       }
       .brand-title h1 { font-size: 14.5px; }
-      .menu-toggle-btn { padding: 4px 8px; font-size: 11.5px; }
+      .menu-toggle-btn { min-width: 44px; }
       .status-badge { padding: 3px 7px; font-size: 10.5px; }
 
-      .chat-container { padding: 8px; }
+      .chat-container { padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
+      .chat-messages { gap: 10px; padding-inline: 2px; }
       .msg-wrapper { max-width: 94%; }
-      .msg-wrapper.bot { max-width: 98%; }
-      .msg-bubble { padding: 9px 12px; font-size: 13px; }
+      .msg-wrapper.bot { max-width: 100%; }
+      .msg-bubble { padding: 9px 11px; }
+      .msg-content { font-size: 15px; }
+      .input-section { padding: 3px 6px; gap: 4px; }
+      textarea#questionInput { font-size: 16px; min-height: 44px; }
+      .menu-toggle-btn, .btn-send, .btn-stop, #attachImage, .close-sidebar-btn { min-height: 44px; }
+      .btn-send, .btn-stop { padding: 6px 9px; font-size: 12px; }
+      #attachImage, .close-sidebar-btn { min-width: 44px; justify-content: center; }
+      .msg-toolbar { flex-wrap: wrap; }
+      .msg-btn { min-height: 30px; }
+      .speech-settings label { flex-wrap: wrap; }
+      .speech-settings select { max-width: min(210px, 58vw); }
+    }
 
-      .input-section { padding: 5px 8px; }
-      textarea#questionInput { font-size: 13px; min-height: 38px; }
-      .btn-send, .btn-stop { padding: 7px 12px; font-size: 12px; }
+    @media (max-width: 360px) {
+      .header-right { gap: 5px; }
+      .brand-title h1 { font-size: 12px; }
+    }
+
+    @media (max-height: 450px) {
+      .speech-settings { max-height: 24vh; max-height: 24dvh; }
+      .image-preview img { width: 32px; height: 32px; }
     }
   </style>
 </head>
@@ -1023,26 +1175,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="backdrop-overlay" id="backdropOverlay" onclick="closeSidebarMobile()"></div>
 
   <!-- الشريط الجانبي (دفتر الملاحظات) -->
-  <aside class="sidebar" id="sidebar">
+  <aside class="sidebar collapsed" id="sidebar" aria-labelledby="sidebarTitle">
     <div class="sidebar-header">
       <h2>
         <i class="fa-solid fa-book-bookmark" style="color: #1d4ed8;"></i>
-        <span>دفتر الملاحظات</span>
+        <span id="sidebarTitle">المحادثات السابقة</span>
         <span class="badge" id="notesCountBadge">0</span>
       </h2>
       <button class="close-sidebar-btn" onclick="closeSidebarMobile()"><i class="fa-solid fa-xmark"></i></button>
     </div>
 
     <div class="sidebar-actions">
-      <!-- زر المطور مع أيقونة البرمجة -->
-      <button class="sidebar-dev-btn" onclick="openDevModal()">
-        <span class="dev-code-icon">&lt;/&gt;</span>
-        <div class="dev-btn-text">
-          <span class="dev-main-title">المطور (عمرو الشرافي)</span>
-          <span class="dev-sub-title">السيرة الذاتية ومعرض الأعمال <i class="fa-solid fa-arrow-up-right-from-square" style="font-size: 8.5px;"></i></span>
-        </div>
-      </button>
-
       <button class="new-chat-btn" onclick="createNewChat()">
         <i class="fa-solid fa-plus"></i>
         <span>محادثة جديدة</span>
@@ -1057,8 +1200,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="notes-list" id="notesListContainer"></div>
 
     <div class="sidebar-footer">
-      <span id="savedStatsText">لا توجد محادثات</span>
-      <button class="clear-all-notes-btn" onclick="confirmClearAllNotes()"><i class="fa-regular fa-trash-can"></i> مسح الكل</button>
+      <div class="sidebar-footer-status">
+        <span id="savedStatsText">لا توجد محادثات</span>
+        <button class="clear-all-notes-btn" onclick="confirmClearAllNotes()"><i class="fa-regular fa-trash-can"></i> مسح الكل</button>
+      </div>
+      <button class="sidebar-dev-btn" onclick="openDevModal()">
+        <span class="dev-code-icon">&lt;/&gt;</span>
+        <span class="dev-btn-text">
+          <span class="dev-main-title">حول المطور</span>
+          <span class="dev-sub-title">السيرة الذاتية ومعرض الأعمال <i class="fa-solid fa-arrow-up-right-from-square" style="font-size: 8.5px;"></i></span>
+        </span>
+      </button>
     </div>
   </aside>
 
@@ -1066,9 +1218,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="main-wrapper">
     <header>
       <div class="header-right">
-        <button class="menu-toggle-btn" onclick="handleSidebarToggle()">
-          <i class="fa-solid fa-book-bookmark"></i>
-          <span>الملاحظات</span>
+        <button id="sidebarToggle" type="button" class="menu-toggle-btn" aria-label="المحادثات السابقة"
+                aria-controls="sidebar" aria-expanded="false" title="المحادثات السابقة" onclick="handleSidebarToggle()">
+          <span class="menu-toggle-icon" aria-hidden="true"></span>
         </button>
         <div class="brand-title">
           <h1>Amro AI CHAT <i class="fa-solid fa-wand-magic-sparkles" style="color: #2563eb; font-size: 13px;"></i></h1>
@@ -1083,6 +1235,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="chat-container">
       <div class="chat-messages" id="chatMessagesArea"></div>
 
+      <div id="imagePreview" class="image-preview" hidden>
+        <img id="imageThumbnail" alt="معاينة الصورة المرفقة">
+        <span id="imageName"></span>
+        <button id="removeImage" type="button" class="msg-btn">إزالة الصورة</button>
+      </div>
+      <div class="media-controls">
+        <details id="speechControls" hidden>
+          <summary>إعدادات القراءة الصوتية</summary>
+          <div class="speech-settings">
+            <label>الصوت
+              <select id="speechVoice" data-max-chars="{{ max_speech_chars }}">
+                <optgroup label="أصوات Gemini العربية">
+                  {% for voice, label in speech_voices.items() %}
+                  <option value="gemini:{{ voice }}">{{ label }}</option>
+                  {% endfor %}
+                </optgroup>
+                <optgroup id="deviceVoices" label="أصوات الجهاز" hidden></optgroup>
+              </select>
+            </label>
+            <label>السرعة <input id="speechRate" type="range" min="0.5" max="2" step="0.1" value="1"></label>
+            <label>مستوى الصوت <input id="speechVolume" type="range" min="0" max="1" step="0.05" value="1"></label>
+            <button id="speechPause" type="button" class="msg-btn" disabled>إيقاف مؤقت</button>
+            <button id="speechResume" type="button" class="msg-btn" disabled>مواصلة القراءة</button>
+            <button id="speechReplay" type="button" class="msg-btn" disabled>إعادة القراءة</button>
+            <button id="speechStop" type="button" class="msg-btn" disabled>إيقاف القراءة</button>
+          </div>
+        </details>
+        <span id="speechStatus" role="status"></span>
+      </div>
       <div class="input-section">
         <textarea 
           id="questionInput" 
@@ -1090,6 +1271,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           rows="1"></textarea>
         
         <div class="action-controls">
+          <input id="imageInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+          <button id="attachImage" type="button" class="msg-btn" aria-label="إرفاق صورة" title="إرفاق صورة">
+            <i class="fa-solid fa-paperclip" aria-hidden="true"></i>
+          </button>
           <button id="sendBtn" class="btn-send" onclick="handleSendMessage()">
             <span>إرسال</span>
             <i class="fa-solid fa-paper-plane"></i>
@@ -1145,7 +1330,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const STORAGE_KEYS = {
       NOTES: "amro_ai_notes_v2",
-      ACTIVE_CHAT: "amro_ai_active_chat_v2"
+      ACTIVE_CHAT: "amro_ai_active_chat_v2",
+      SPEECH_VOICE: "amro_ai_speech_voice",
+      WELCOMED: "amro_ai_welcomed"
     };
 
     let currentHistory = [];
@@ -1154,6 +1341,341 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let abortController = null;
     let notes = loadSavedNotes();
     let searchTerm = "";
+    let attachedImage = null;
+    let imageRead = null;
+    const imageInput = document.getElementById("imageInput");
+    const attachImage = document.getElementById("attachImage");
+
+    function clearImage() {
+      imageRead?.abort();
+      imageRead = null;
+      attachedImage = null;
+      imageInput.value = "";
+      document.getElementById("imagePreview").hidden = true;
+      document.getElementById("imageThumbnail").removeAttribute("src");
+    }
+
+    function showAttachedImage(image) {
+      attachedImage = image;
+      document.getElementById("imageThumbnail").src = image.preview;
+      document.getElementById("imageName").textContent = image.name;
+      document.getElementById("imagePreview").hidden = false;
+    }
+
+    attachImage.onclick = () => imageInput.click();
+    document.getElementById("removeImage").onclick = clearImage;
+    imageInput.onchange = () => {
+      const file = imageInput.files[0];
+      if (!file) return;
+      clearImage();
+      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+          !file.size || file.size > 2 * 1024 * 1024) {
+        setStatus("اختر صورة JPEG أو PNG أو WebP بحجم حتى 2 ميبيبايت", "ready",
+          "fa-solid fa-triangle-exclamation");
+        return;
+      }
+
+      const reader = new FileReader();
+      imageRead = reader;
+      reader.onload = () => {
+        const preview = reader.result;
+        showAttachedImage({ name: file.name, preview, mime_type: file.type, data: preview.split(",")[1] });
+        setStatus("الصورة جاهزة للإرسال", "ready");
+      };
+      reader.onerror = () => setStatus("تعذرت قراءة الصورة", "ready");
+      reader.onloadend = () => {
+        if (imageRead === reader) imageRead = null;
+      };
+      reader.readAsDataURL(file);
+    };
+
+    const synth = window.speechSynthesis;
+    const supportsDeviceSpeech = Boolean(synth && window.SpeechSynthesisUtterance);
+    const speechControls = document.getElementById("speechControls");
+    const speechVoice = document.getElementById("speechVoice");
+    const speechRate = document.getElementById("speechRate");
+    const speechVolume = document.getElementById("speechVolume");
+    const speechPause = document.getElementById("speechPause");
+    const speechResume = document.getElementById("speechResume");
+    const speechReplay = document.getElementById("speechReplay");
+    const speechStop = document.getElementById("speechStop");
+    const speechStatus = document.getElementById("speechStatus");
+    let speechSession = null;
+    let replayLastReply = null;
+    let latestSpeechContent = null;
+    let preparedSpeech = null;
+
+    function updateSpeechControls() {
+      const ready = speechSession && !speechSession.loading;
+      speechPause.disabled = !ready || speechSession.paused;
+      speechResume.disabled = !ready || !speechSession.paused;
+      speechStop.disabled = !speechSession;
+      speechReplay.disabled = !replayLastReply;
+    }
+
+    function clearSpeechReply() {
+      replayLastReply = null;
+      latestSpeechContent = null;
+      stopSpeech();
+      discardPreparedSpeech();
+    }
+
+    function stopSpeech() {
+      const session = speechSession;
+      speechSession = null;
+      if (session) {
+        if (session.audio) {
+          session.controller.abort();
+          if (session.preparedFirst && session.preparedFirst !== preparedSpeech) {
+            session.preparedFirst.controller.abort();
+          }
+          session.audio.pause();
+          session.audio.removeAttribute("src");
+          session.audio.load();
+          if (session.url) URL.revokeObjectURL(session.url);
+        } else {
+          synth.cancel();
+          if (session.paused) synth.resume();
+        }
+        session.button.setAttribute("aria-pressed", "false");
+      }
+      speechStatus.textContent = "";
+      updateSpeechControls();
+    }
+
+    function speechText(content) {
+      const readable = content.cloneNode(true);
+      readable.querySelectorAll("pre, button, .response-notice").forEach(element => element.remove());
+      const text = Array.from(readable.querySelectorAll("p, li, h1, h2, h3, h4, h5, h6, tr"))
+        .filter(element => !element.querySelector("p, li, tr"))
+        .map(element => element.textContent.trim()).filter(Boolean).join(" ");
+      return (text || readable.textContent).replace(/\s+/g, " ").trim();
+    }
+
+    function splitSpeech(text, limit) {
+      const pattern = new RegExp(".{1," + limit + "}(?:\\s|$)|.{1," + limit + "}", "gu");
+      return text.match(pattern)?.map(chunk => chunk.trim()) || [];
+    }
+
+    function cloudSpeechChunks(text) {
+      const limit = Number(speechVoice.dataset.maxChars);
+      const intro = splitSpeech(text, Math.min(180, limit))[0];
+      if (!intro) return [];
+      return [intro, ...splitSpeech(text.slice(intro.length).trimStart(), limit)];
+    }
+
+    function discardPreparedSpeech() {
+      if (preparedSpeech && speechSession?.preparedFirst !== preparedSpeech) {
+        preparedSpeech.controller.abort();
+      }
+      preparedSpeech = null;
+    }
+
+    function prepareReplySpeech(content) {
+      latestSpeechContent = content;
+      const voice = speechVoice.value.startsWith("gemini:") ? speechVoice.value.slice(7) : null;
+      const first = voice && cloudSpeechChunks(speechText(content))[0];
+      if (first && first === preparedSpeech?.text && voice === preparedSpeech.voice) return;
+      discardPreparedSpeech();
+      if (!first) return;
+
+      const controller = new AbortController();
+      const entry = { voice, text: first, controller };
+      entry.result = speechResult(first, voice, controller.signal);
+      preparedSpeech = entry;
+      entry.result.then(result => {
+        if (result.error && preparedSpeech === entry) preparedSpeech = null;
+      });
+    }
+
+    function readMessage(content, button, replay = false) {
+      const wasPlaying = !replay && speechSession?.button === button;
+      stopSpeech();
+      if (wasPlaying) return;
+      const spokenText = speechText(content);
+      if (!spokenText) {
+        speechStatus.textContent = "لا يوجد نص لقراءته.";
+        return;
+      }
+
+      const voiceURI = speechVoice.value;
+      const cloudVoice = voiceURI.startsWith("gemini:") ? voiceURI.slice(7) : null;
+      const chunks = cloudVoice ? cloudSpeechChunks(spokenText) : splitSpeech(spokenText, 160);
+      const session = { button, paused: false, index: 0, nextPending: false, voiceURI };
+      if (cloudVoice) {
+        session.audio = new Audio();
+        session.controller = new AbortController();
+        if (preparedSpeech?.voice === cloudVoice && preparedSpeech.text === chunks[0]) {
+          session.preparedFirst = preparedSpeech;
+        }
+      }
+      speechSession = session;
+      replayLastReply = () => readMessage(content, button, true);
+      speechControls.open = true;
+      button.setAttribute("aria-pressed", "true");
+      updateSpeechControls();
+
+      function speakNext() {
+        if (speechSession !== session) return;
+        if (session.paused) {
+          session.nextPending = true;
+          return;
+        }
+        session.nextPending = false;
+        const chunk = chunks[session.index++];
+        if (chunk === undefined) {
+          stopSpeech();
+          return;
+        }
+        if (cloudVoice) {
+          loadCloudSpeech(session, chunk, cloudVoice, chunks[session.index]);
+          return;
+        }
+        const utterance = new SpeechSynthesisUtterance(chunk.trim());
+        const voices = synth.getVoices();
+        const language = /\p{Script=Arabic}/u.test(chunk) ? "ar" : "en";
+        const voice = voices.find(item => item.voiceURI === session.voiceURI) ||
+          voices.find(item => item.lang.split("-")[0] === language);
+        utterance.lang = voice?.lang || language;
+        if (voice) utterance.voice = voice;
+        utterance.rate = Number(speechRate.value);
+        utterance.volume = Number(speechVolume.value);
+        utterance.onend = speakNext;
+        utterance.onerror = () => {
+          if (speechSession !== session) return;
+          stopSpeech();
+          speechStatus.textContent = "تعذرت القراءة الصوتية. جرّب صوتًا آخر من الإعدادات.";
+        };
+        session.utterance = utterance;
+        synth.speak(utterance);
+      }
+
+      session.speakNext = speakNext;
+      if (session.audio) session.audio.onended = speakNext;
+      speechStatus.textContent = "القراءة الصوتية قيد التشغيل";
+      speakNext();
+    }
+
+    async function playCloudSpeech(session) {
+      try {
+        await session.audio.play();
+        if (speechSession === session && !session.paused) {
+          speechStatus.textContent = "القراءة الصوتية قيد التشغيل";
+        }
+      } catch (error) {
+        if (speechSession !== session || error.name === "AbortError") return;
+        if (error.name === "NotAllowedError") {
+          session.paused = true;
+          speechStatus.textContent = "الصوت جاهز. اضغط «مواصلة القراءة» لتشغيله.";
+          updateSpeechControls();
+        } else {
+          stopSpeech();
+          speechStatus.textContent = "تعذر تشغيل المقطع الصوتي.";
+        }
+      }
+    }
+
+    async function speechResult(text, voice, signal) {
+      try {
+        const response = await fetch("/speech", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, voice }),
+          signal
+        });
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.error || "تعذر توليد الصوت. جرّب مرة أخرى.");
+        }
+        return { audio: await response.blob() };
+      } catch (error) {
+        return { error };
+      }
+    }
+
+    async function loadCloudSpeech(session, text, voice, followingText) {
+      session.loading = true;
+      speechStatus.textContent = "جاري إعداد الصوت...";
+      updateSpeechControls();
+      try {
+        const queued = session.prefetched || (session.index === 1 ? session.preparedFirst?.result : null);
+        session.prefetched = null;
+        const { audio, error } = await (queued || speechResult(text, voice, session.controller.signal));
+        if (error) throw error;
+        if (speechSession !== session) return;
+        if (session.url) URL.revokeObjectURL(session.url);
+        session.url = URL.createObjectURL(audio);
+        session.audio.src = session.url;
+        session.audio.playbackRate = Number(speechRate.value);
+        session.audio.volume = Number(speechVolume.value);
+        session.loading = false;
+        updateSpeechControls();
+        if (followingText) {
+          session.prefetched = speechResult(followingText, voice, session.controller.signal);
+        }
+        await playCloudSpeech(session);
+      } catch (error) {
+        if (speechSession !== session) return;
+        stopSpeech();
+        speechStatus.textContent = error.message;
+      }
+    }
+
+    speechControls.hidden = false;
+    let selectedVoice = "gemini:Kore";
+    try { selectedVoice = localStorage.getItem(STORAGE_KEYS.SPEECH_VOICE) ?? selectedVoice; } catch (e) {}
+    speechVoice.onchange = () => {
+      selectedVoice = speechVoice.value;
+      try { localStorage.setItem(STORAGE_KEYS.SPEECH_VOICE, selectedVoice); } catch (e) {}
+      if (latestSpeechContent) prepareReplySpeech(latestSpeechContent);
+    };
+    function loadVoices() {
+      const group = document.getElementById("deviceVoices");
+      if (supportsDeviceSpeech) {
+        const voices = synth.getVoices().sort((a, b) =>
+          Number(/^ar/i.test(b.lang)) - Number(/^ar/i.test(a.lang)) || a.name.localeCompare(b.name));
+        group.hidden = false;
+        group.replaceChildren(new Option("صوت الجهاز التلقائي", ""), ...voices.map(voice =>
+          new Option(voice.name + " (" + voice.lang + ")", voice.voiceURI)));
+      }
+      if (Array.from(speechVoice.options).some(option => option.value === selectedVoice)) {
+        speechVoice.value = selectedVoice;
+      }
+    }
+    if (supportsDeviceSpeech) synth.addEventListener("voiceschanged", loadVoices);
+    loadVoices();
+
+    speechPause.onclick = () => {
+      const session = speechSession;
+      if (!session || session.paused || session.loading) return;
+      session.paused = true;
+      if (session.audio) session.audio.pause();
+      else synth.pause();
+      speechStatus.textContent = "القراءة متوقفة مؤقتًا";
+      updateSpeechControls();
+    };
+    speechResume.onclick = () => {
+      const session = speechSession;
+      if (!session?.paused || session.loading) return;
+      session.paused = false;
+      if (session.audio) {
+        playCloudSpeech(session);
+      } else {
+        speechStatus.textContent = "القراءة الصوتية قيد التشغيل";
+        synth.resume();
+        if (session.nextPending) session.speakNext();
+      }
+      updateSpeechControls();
+    };
+    speechRate.addEventListener("input", () => {
+      if (speechSession?.audio) speechSession.audio.playbackRate = Number(speechRate.value);
+    });
+    speechVolume.addEventListener("input", () => {
+      if (speechSession?.audio) speechSession.audio.volume = Number(speechVolume.value);
+    });
+    speechReplay.onclick = () => replayLastReply?.();
+    speechStop.onclick = stopSpeech;
+    window.addEventListener("pagehide", clearSpeechReply);
 
     function loadSavedNotes() {
       try {
@@ -1167,14 +1689,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function saveNotesToStorage() {
       try {
         localStorage.setItem(STORAGE_KEYS.NOTES, JSON.stringify(notes));
-      } catch (e) {}
+        return true;
+      } catch (e) {
+        return false;
+      }
     }
 
-    function saveActiveChatToStorage() {
+    function saveActiveChatToStorage(history = currentHistory) {
       try {
-        if (currentHistory && currentHistory.length > 0) {
+        if (history.length > 0) {
           localStorage.setItem(STORAGE_KEYS.ACTIVE_CHAT, JSON.stringify({
-            history: currentHistory,
+            history,
             currentNoteId: currentNoteId,
             timestamp: Date.now()
           }));
@@ -1184,22 +1709,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } catch (e) {}
     }
 
+    const mobileLayout = window.matchMedia("(max-width: 768px), (pointer: coarse) and (max-height: 500px)");
+    mobileLayout.addEventListener("change", closeSidebarMobile);
+
+    function updateSidebarToggle(sidebar) {
+      const expanded = mobileLayout.matches
+        ? sidebar.classList.contains("open")
+        : !sidebar.classList.contains("collapsed");
+      document.getElementById("sidebarToggle").setAttribute("aria-expanded", String(expanded));
+    }
+
     function handleSidebarToggle() {
       const sidebar = document.getElementById("sidebar");
       const overlay = document.getElementById("backdropOverlay");
 
-      if (window.innerWidth <= 768) {
-        const isOpen = sidebar.classList.contains("open");
-        if (isOpen) {
-          sidebar.classList.remove("open");
-          overlay.classList.remove("show");
-        } else {
-          sidebar.classList.add("open");
-          overlay.classList.add("show");
-        }
+      if (mobileLayout.matches) {
+        overlay.classList.toggle("show", sidebar.classList.toggle("open"));
       } else {
         sidebar.classList.toggle("collapsed");
       }
+      updateSidebarToggle(sidebar);
     }
 
     function closeSidebarMobile() {
@@ -1207,6 +1736,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const overlay = document.getElementById("backdropOverlay");
       sidebar.classList.remove("open");
       overlay.classList.remove("show");
+      updateSidebarToggle(sidebar);
     }
 
     function openDevModal() {
@@ -1231,7 +1761,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else {
         icon = '<i class="fa-solid fa-bookmark"></i> ';
       }
-      badge.innerHTML = icon + escapeHtml(text);
+      badge.innerHTML = icon + "<span>" + escapeHtml(text) + "</span>";
+      badge.title = text;
       badge.className = "status-badge " + type;
     }
 
@@ -1252,10 +1783,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function renderMarkdownToHtml(markdownText) {
       const rawHtml = marked.parse(markdownText || "");
-      return DOMPurify.sanitize(rawHtml, { ADD_ATTR: ['target', 'rel'] });
+      const sanitized = DOMPurify.sanitize(rawHtml, { ADD_ATTR: ['target', 'rel'] });
+      if (!sanitized.includes("<table")) return sanitized;
+      const template = document.createElement("template");
+      template.innerHTML = sanitized;
+      template.content.querySelectorAll("table").forEach(table => {
+        const wrapper = document.createElement("div");
+        wrapper.className = "message-table";
+        table.replaceWith(wrapper);
+        wrapper.append(table);
+      });
+      return template.innerHTML;
     }
 
-    function createMessageElement(role, text = "") {
+    function createMessageElement(role, text = "", image = null) {
       const area = document.getElementById("chatMessagesArea");
       const wrapper = document.createElement("div");
       wrapper.className = `msg-wrapper ${role}`;
@@ -1268,6 +1809,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (role === "user") {
         content.textContent = text;
+        if (image?.preview) {
+          const preview = document.createElement("img");
+          preview.className = "message-image";
+          preview.alt = "الصورة المرفقة";
+          preview.src = image.preview;
+          bubble.appendChild(preview);
+        }
+        if (image?.name) {
+          const label = document.createElement("span");
+          label.className = "image-label";
+          label.textContent = "صورة: " + image.name;
+          bubble.appendChild(label);
+        }
       } else {
         content.innerHTML = renderMarkdownToHtml(text);
       }
@@ -1283,6 +1837,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         copyBtn.onclick = () => copyText(wrapper.dataset.fullText || "", copyBtn);
 
         toolbar.appendChild(copyBtn);
+        const readButton = document.createElement("button");
+        readButton.type = "button";
+        readButton.className = "msg-btn";
+        readButton.innerHTML = '<i class="fa-solid fa-volume-high" aria-hidden="true"></i> قراءة الرد';
+        readButton.setAttribute("aria-pressed", "false");
+        readButton.disabled = !text;
+        readButton.onclick = () => readMessage(content, readButton);
+        toolbar.appendChild(readButton);
+        wrapper.updateReplyActions = (available) => {
+          readButton.disabled = copyBtn.disabled = !available;
+        };
+        wrapper.updateReplyActions(Boolean(text));
         bubble.appendChild(toolbar);
       }
 
@@ -1446,13 +2012,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         currentNoteId = newId;
       }
 
-      saveNotesToStorage();
+      const saved = saveNotesToStorage();
       saveActiveChatToStorage();
       renderNotesList();
+      return saved;
     }
 
     function loadNoteById(id) {
-      if (isGenerating) handleStopGeneration();
+      if (isGenerating) return;
+      clearSpeechReply();
+      clearImage();
       autoSaveCurrentChatToNotes();
 
       const target = notes.find(n => n.id === id);
@@ -1465,7 +2034,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderNotesList();
 
       setStatus("معروضة", "ready", "fa-solid fa-book-open");
-      if (window.innerWidth <= 768) closeSidebarMobile();
+      if (mobileLayout.matches) closeSidebarMobile();
     }
 
     function togglePinNote(event, id) {
@@ -1534,6 +2103,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       saveNotesToStorage();
 
       if (currentNoteId === id) {
+        clearSpeechReply();
         currentNoteId = null;
         currentHistory = [];
         saveActiveChatToStorage();
@@ -1545,6 +2115,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function confirmClearAllNotes() {
       if (notes.length === 0) return;
       if (confirm("⚠️ هل أنت متأكد من مسح كافة المحادثات المحفوظة؟")) {
+        clearSpeechReply();
         notes = [];
         currentNoteId = null;
         currentHistory = [];
@@ -1556,7 +2127,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function createNewChat() {
-      if (isGenerating) handleStopGeneration();
+      if (isGenerating) return;
+      clearSpeechReply();
+      clearImage();
       autoSaveCurrentChatToNotes();
 
       currentHistory = [];
@@ -1566,7 +2139,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderNotesList();
       setStatus("جاهز ✨", "ready");
 
-      if (window.innerWidth <= 768) closeSidebarMobile();
+      if (mobileLayout.matches) closeSidebarMobile();
       document.getElementById("questionInput").focus();
     }
 
@@ -1582,14 +2155,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       currentHistory.forEach(msg => {
         const text = msg.parts?.[0]?.text || "";
         if (text) {
-          createMessageElement(msg.role === "user" ? "user" : "bot", text);
+          createMessageElement(msg.role === "user" ? "user" : "bot", text, msg.image);
         }
       });
       scrollToBottom();
     }
 
-    function showWelcomeMessage() {
+    function showWelcomeMessage(firstVisit = false, returning = false) {
       const area = document.getElementById("chatMessagesArea");
+      if (!firstVisit) {
+        const hint = document.createElement("p");
+        hint.className = "welcome-back";
+        hint.textContent = returning ? "أهلًا بعودتك! ابدأ محادثة جديدة." : "اكتب رسالة أو أرفق صورة للبدء.";
+        area.replaceChildren(hint);
+        return;
+      }
       area.innerHTML = `
         <div class="welcome-card">
           <h3><i class="fa-solid fa-wand-magic-sparkles" style="color: #2563eb;"></i> <span>أهلاً بك في Amro AI CHAT</span></h3>
@@ -1599,21 +2179,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `;
     }
 
-    async function handleSendMessage() {
-      if (isGenerating) return;
+    function handleSendMessage() {
+      if (isGenerating || imageRead) return;
 
       const input = document.getElementById("questionInput");
-      const question = input.value.trim();
+      const image = attachedImage;
+      const question = input.value.trim() || (image ? "صف هذه الصورة واشرح ما يظهر فيها." : "");
       if (!question) return;
 
-      createMessageElement("user", question);
+      const userMessage = { role: "user", parts: [{ text: question }] };
+      if (image) userMessage.image = { name: image.name };
       input.value = "";
       adjustTextareaHeight(input);
+      clearImage();
+      startMessageTurn(userMessage, image);
+    }
+
+    function startMessageTurn(userMessage, image) {
+      createMessageElement("user", userMessage.parts[0].text, image);
+      sendMessageTurn({ userMessage, image, bot: createMessageElement("bot", "") });
+    }
+
+    async function sendMessageTurn(turn) {
+      const { userMessage, image, bot: botElements } = turn;
+      const question = userMessage.parts[0].text;
+      const existingPartial = turn.partialReply;
+      const replacesPartial = Boolean(existingPartial && currentHistory.at(-1) === existingPartial);
+      const requestHistory = replacesPartial ? currentHistory.slice(0, -2) : currentHistory.slice();
+      const input = document.getElementById("questionInput");
 
       setGeneratingUI(true);
       setStatus("يكتب الآن...", "streaming", "fa-solid fa-pen-nib fa-bounce");
 
-      const botElements = createMessageElement("bot", "");
+      if (speechSession?.button?.closest(".msg-wrapper") === botElements.wrapper) clearSpeechReply();
+      botElements.wrapper.dataset.fullText = "";
+      botElements.wrapper.updateReplyActions(false);
       botElements.content.innerHTML = `
         <div class="typing-box">
           <i class="fa-solid fa-pen-nib fa-bounce" style="color: #1d4ed8;"></i>
@@ -1624,7 +2224,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `;
 
       abortController = new AbortController();
+      const signal = abortController.signal;
       let fullAnswer = "";
+      let speechPreparationStarted = false;
+      const saveInterruptedChat = () => {
+        const history = [...requestHistory, userMessage];
+        const text = fullAnswer || existingPartial?.parts[0].text;
+        if (text) history.push({ role: "model", parts: [{ text }] });
+        saveActiveChatToStorage(history);
+      };
+      window.addEventListener("pagehide", saveInterruptedChat);
 
       try {
         const response = await fetch("/chat/stream", {
@@ -1632,9 +2241,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             question: question,
-            history: currentHistory
+            history: requestHistory.slice(-20).map(message => ({
+              role: message.role,
+              parts: [{ text: (message.parts?.[0]?.text || "").slice(0, 4000) }]
+            })),
+            image: image ? { mime_type: image.mime_type, data: image.data } : undefined
           }),
-          signal: abortController.signal
+          signal
         });
 
         if (response.status === 429) {
@@ -1650,6 +2263,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const reader = response.body.getReader();
         const decoder = new TextDecoder("utf-8");
         let buffer = "";
+        let completed = false;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -1664,48 +2278,81 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!trimmed.startsWith("data: ")) continue;
             const dataStr = trimmed.slice(6).trim();
 
-            if (dataStr === "[DONE]") break;
+            if (dataStr === "[DONE]") {
+              completed = true;
+              break;
+            }
 
-            try {
-              const parsed = JSON.parse(dataStr);
-              if (parsed.error) throw new Error(parsed.error);
-              if (parsed.chunk) {
-                fullAnswer += parsed.chunk;
-                botElements.content.innerHTML = renderMarkdownToHtml(fullAnswer) + ' <span class="streaming-cursor"></span>';
-                scrollToBottom();
+            const parsed = JSON.parse(dataStr);
+            if (parsed.error) throw new Error(parsed.error);
+            if (parsed.chunk) {
+              fullAnswer += parsed.chunk;
+              botElements.content.innerHTML = renderMarkdownToHtml(fullAnswer) + ' <span class="streaming-cursor"></span>';
+              if (!speechPreparationStarted && speechVoice.value.startsWith("gemini:") &&
+                  fullAnswer.length >= 220 && speechText(botElements.content).length >= 220) {
+                prepareReplySpeech(botElements.content);
+                speechPreparationStarted = true;
               }
-            } catch (jsonErr) {}
+              scrollToBottom();
+            }
           }
         }
 
+        signal.throwIfAborted();
+        if (!completed || !fullAnswer) throw new Error("لم يكتمل رد النموذج. جرّب الإرسال مجددًا.");
         botElements.content.innerHTML = renderMarkdownToHtml(fullAnswer);
         botElements.wrapper.dataset.fullText = fullAnswer;
+        botElements.wrapper.updateReplyActions(true);
         enhanceCodeBlocks(botElements.wrapper);
+        prepareReplySpeech(botElements.content);
 
-        currentHistory.push({ role: "user", parts: [{ text: question }] });
-        currentHistory.push({ role: "model", parts: [{ text: fullAnswer }] });
+        currentHistory = [...requestHistory, userMessage, { role: "model", parts: [{ text: fullAnswer }] }];
+        turn.partialReply = null;
 
         autoSaveCurrentChatToNotes();
         setStatus(currentNoteId ? "محفوظة" : "جاهز", "ready");
 
       } catch (err) {
-        if (err.name === "AbortError") {
-          if (fullAnswer) {
-            botElements.content.innerHTML = renderMarkdownToHtml(fullAnswer) + `<div style="font-size: 11px; color: #dc2626; margin-top: 5px;"><i class="fa-solid fa-circle-stop"></i> (تم إيقاف الرد)</div>`;
-            botElements.wrapper.dataset.fullText = fullAnswer;
-            enhanceCodeBlocks(botElements.wrapper);
-            currentHistory.push({ role: "user", parts: [{ text: question }] });
-            currentHistory.push({ role: "model", parts: [{ text: fullAnswer }] });
-            autoSaveCurrentChatToNotes();
-          } else {
-            botElements.content.innerHTML = `<span style="color: #64748b; font-size: 11.5px;"><i class="fa-solid fa-circle-stop"></i> تم إيقاف توليد الإجابة.</span>`;
-          }
+        const stopped = err.name === "AbortError";
+        const partialText = fullAnswer || existingPartial?.parts[0].text;
+        if (partialText) {
+          const reason = stopped ? "تم إيقاف الرد" : "انقطع الرد قبل اكتماله";
+          botElements.content.innerHTML = renderMarkdownToHtml(partialText);
+          const notice = document.createElement("div");
+          notice.className = "response-notice image-label";
+          notice.textContent = reason;
+          botElements.content.appendChild(notice);
+          botElements.wrapper.dataset.fullText = partialText;
+          botElements.wrapper.updateReplyActions(true);
+          enhanceCodeBlocks(botElements.wrapper);
+          turn.partialReply = { role: "model", parts: [{ text: partialText }] };
+          currentHistory = [...requestHistory, userMessage, turn.partialReply];
+          autoSaveCurrentChatToNotes();
+          setStatus(reason, "ready", "fa-solid fa-circle-stop");
+        } else if (stopped) {
+          botElements.content.textContent = "تم إيقاف توليد الإجابة.";
           setStatus("متوقف", "ready", "fa-solid fa-circle-stop");
         } else {
           botElements.content.innerHTML = `<span style="color: #dc2626; font-weight: 700;"><i class="fa-solid fa-triangle-exclamation"></i> عذراً: ${escapeHtml(err.message)}</span>`;
           setStatus("خطأ", "ready", "fa-solid fa-triangle-exclamation");
         }
+
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "msg-btn response-notice retry-message";
+        retry.textContent = "إعادة الإرسال";
+        retry.onclick = () => {
+          if (isGenerating) return;
+          retry.remove();
+          if (botElements.wrapper.parentElement?.lastElementChild === botElements.wrapper) {
+            sendMessageTurn(turn);
+          } else {
+            startMessageTurn(userMessage, image);
+          }
+        };
+        botElements.content.appendChild(retry);
       } finally {
+        window.removeEventListener("pagehide", saveInterruptedChat);
         abortController = null;
         setGeneratingUI(false);
         input.focus();
@@ -1722,6 +2369,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function setGeneratingUI(active) {
       isGenerating = active;
+      attachImage.disabled = active;
       document.getElementById("sendBtn").style.display = active ? "none" : "flex";
       document.getElementById("stopBtn").style.display = active ? "flex" : "none";
     }
@@ -1729,36 +2377,67 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const textarea = document.getElementById("questionInput");
     function adjustTextareaHeight(el) {
       el.style.height = "auto";
-      el.style.height = Math.min(el.scrollHeight, 110) + "px";
+      el.style.height = el.scrollHeight + "px";
     }
     textarea.addEventListener("input", function() { adjustTextareaHeight(this); });
 
+    function fitKeyboardViewport() {
+      const viewport = window.visualViewport;
+      const root = document.documentElement;
+      if (viewport && mobileLayout.matches && document.activeElement === textarea && viewport.scale === 1) {
+        root.style.setProperty("--keyboard-viewport-height", viewport.height + "px");
+      } else {
+        root.style.removeProperty("--keyboard-viewport-height");
+      }
+    }
+
+    window.visualViewport?.addEventListener("resize", fitKeyboardViewport);
+    textarea.addEventListener("focus", fitKeyboardViewport);
+    textarea.addEventListener("blur", fitKeyboardViewport);
+    mobileLayout.addEventListener("change", fitKeyboardViewport);
+
     textarea.addEventListener("keydown", function(e) {
-      if (e.key === "Enter" && !e.shiftKey) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !mobileLayout.matches) {
         e.preventDefault();
         handleSendMessage();
       }
     });
 
-    function initApplication() {
-      renderNotesList();
-
+    function archiveLastChat() {
+      let saved;
       try {
-        const saved = localStorage.getItem(STORAGE_KEYS.ACTIVE_CHAT);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (parsed && Array.isArray(parsed.history) && parsed.history.length > 0) {
-            currentHistory = parsed.history;
-            currentNoteId = parsed.currentNoteId || null;
-            renderCurrentHistory();
-            renderNotesList();
-            setStatus(currentNoteId ? "محفوظة" : "جاهز", "ready");
-            return;
-          }
-        }
-      } catch (e) {}
+        saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.ACTIVE_CHAT));
+      } catch (e) {
+        return;
+      }
+      if (!Array.isArray(saved?.history) || !saved.history.length) return;
 
-      showWelcomeMessage();
+      const existing = notes.find(note => note.id === saved.currentNoteId);
+      let archived = Boolean(existing && (
+        existing.updatedAt > saved.timestamp ||
+        JSON.stringify(existing.history) === JSON.stringify(saved.history)
+      ));
+      if (!archived) {
+        currentHistory = saved.history;
+        currentNoteId = existing?.id ?? null;
+        archived = autoSaveCurrentChatToNotes();
+      }
+      currentHistory = [];
+      currentNoteId = null;
+      if (archived) saveActiveChatToStorage();
+      return archived;
+    }
+
+    function initApplication() {
+      const archived = archiveLastChat();
+      renderNotesList();
+      let firstVisit = true;
+      try {
+        firstVisit = localStorage.getItem(STORAGE_KEYS.WELCOMED) !== "1";
+        localStorage.setItem(STORAGE_KEYS.WELCOMED, "1");
+      } catch (e) {}
+      showWelcomeMessage(firstVisit, !firstVisit);
+      if (archived === false) setStatus("تعذر حفظ المحادثة السابقة في المتصفح", "ready", "fa-solid fa-triangle-exclamation");
     }
 
     window.addEventListener("DOMContentLoaded", initApplication);
@@ -1804,12 +2483,9 @@ def chat_stream():
             "error": "مفتاح Gemini API غير مضبوط في ملف .env."
         }), 500
 
-    validated, err_msg = validate_and_sanitize_payload(request.json or {})
+    contents, err_msg = validate_and_sanitize_payload(request.get_json(silent=True))
     if err_msg:
         return jsonify({"error": err_msg}), 400
-
-    question, history = validated
-    contents = history + [{"role": "user", "parts": [{"text": question}]}]
 
     payload = {
         "system_instruction": {
@@ -1823,7 +2499,8 @@ def chat_stream():
     }
 
     def generate_events():
-        model_errors = []
+        upstream_statuses = set()
+        blocked = False
         stream_success = False
 
         for model in PRIMARY_MODELS:
@@ -1834,44 +2511,52 @@ def chat_stream():
             }
 
             try:
-                res = requests.post(url, headers=headers, json=payload, stream=True, timeout=8)
-                if not res.ok:
-                    try:
-                        err_text = res.json().get("error", {}).get("message", res.text[:200])
-                    except Exception:
-                        err_text = res.text[:200]
-                    model_errors.append(f"{model}: {err_text}")
-                    continue
-
-                for line in res.iter_lines():
-                    if not line:
+                with requests.post(url, headers=headers, json=payload, stream=True, timeout=(8, 25)) as res:
+                    if not res.ok:
+                        upstream_statuses.add(res.status_code)
+                        app.logger.warning("Gemini stream rejected: model=%s status=%s", model, res.status_code)
                         continue
-                    line_str = line.decode("utf-8")
-                    if line_str.startswith("data: "):
-                        data_content = line_str[6:].strip()
-                        try:
-                            parsed_data = json.loads(data_content)
-                            candidates = parsed_data.get("candidates", [])
-                            if candidates:
-                                parts = candidates[0].get("content", {}).get("parts", [])
-                                for p in parts:
-                                    text_chunk = p.get("text", "")
-                                    if text_chunk:
-                                        stream_success = True
-                                        event_data = json.dumps({"chunk": text_chunk, "model": model}, ensure_ascii=False)
-                                        yield f"data: {event_data}\n\n"
-                        except Exception:
-                            continue
 
+                    for line in res.iter_lines():
+                        if not line:
+                            continue
+                        line_str = line.decode("utf-8")
+                        if line_str.startswith("data: "):
+                            data_content = line_str[6:].strip()
+                            try:
+                                parsed_data = json.loads(data_content)
+                                if parsed_data.get("promptFeedback", {}).get("blockReason"):
+                                    blocked = True
+                                candidates = parsed_data.get("candidates", [])
+                                if candidates:
+                                    parts = candidates[0].get("content", {}).get("parts", [])
+                                    for p in parts:
+                                        text_chunk = p.get("text", "")
+                                        if text_chunk:
+                                            stream_success = True
+                                            event_data = json.dumps({"chunk": text_chunk, "model": model}, ensure_ascii=False)
+                                            yield f"data: {event_data}\n\n"
+                            except Exception:
+                                continue
+
+                    if stream_success:
+                        yield "data: [DONE]\n\n"
+                        return
+
+            except requests.RequestException as error:
+                app.logger.warning("Gemini stream failed: model=%s type=%s", model, type(error).__name__)
                 if stream_success:
-                    yield "data: [DONE]\n\n"
+                    yield 'data: {"error":"انقطع الاتصال بالنموذج قبل اكتمال الرد."}\n\n'
                     return
 
-            except Exception as e:
-                model_errors.append(f"{model}: {str(e)}")
-                continue
-
-        error_msg = "تعذر الحصول على استجابة من نماذج الذكاء الاصطناعي حالياً."
+        if blocked:
+            error_msg = "أوقف Gemini هذا الطلب. جرّب صياغة سؤال مختلف أو اختيار صورة أخرى."
+        elif 429 in upstream_statuses:
+            error_msg = "بلغ Gemini حد الاستخدام مؤقتًا. جرّب مرة أخرى بعد قليل."
+        elif upstream_statuses and upstream_statuses <= {400, 404, 415, 422} and len(contents[-1]["parts"]) > 1:
+            error_msg = "رفض Gemini طلب الصورة. جرّب إعادة حفظها بصيغة JPEG أو PNG وإرفاقها مجددًا."
+        else:
+            error_msg = "تعذر الاتصال بنموذج متاح من Gemini حاليًا. جرّب الإرسال مجددًا بعد قليل."
         yield f"data: {json.dumps({'error': error_msg}, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
 
@@ -1901,12 +2586,9 @@ def chat_legacy():
     if not api_key:
         return jsonify({"error": "مفتاح Gemini API غير مهيأ."}), 500
 
-    validated, err_msg = validate_and_sanitize_payload(request.json or {})
+    contents, err_msg = validate_and_sanitize_payload(request.get_json(silent=True))
     if err_msg:
         return jsonify({"error": err_msg}), 400
-
-    question, history = validated
-    contents = history + [{"role": "user", "parts": [{"text": question}]}]
 
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION_TEXT}]},
@@ -1936,6 +2618,78 @@ def chat_legacy():
 
     return jsonify({"error": "تعذر توليد الإجابة من النماذج.", "details": errors}), 503
 
+@app.post("/speech")
+@app.post("/api/speech")
+def generate_speech():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "بيانات القراءة غير صالحة."}), 400
+    text = data.get("text")
+    voice = data.get("voice")
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_SPEECH_CHARS:
+        return jsonify({"error": "نص القراءة فارغ أو يتجاوز الحد المسموح."}), 400
+    if not isinstance(voice, str) or voice not in SPEECH_VOICES:
+        return jsonify({"error": "اختر صوتًا متاحًا من القائمة."}), 400
+
+    allowed, retry_after = rate_limiter.is_allowed(get_client_ip())
+    if not allowed:
+        return jsonify({"error": "بلغت حد الطلبات المؤقت. أعد المحاولة بعد قليل."}), 429, {
+            "Retry-After": str(retry_after)
+        }
+    api_key = get_api_key()
+    if not api_key:
+        return jsonify({"error": "مفتاح Gemini غير متاح. يمكنك اختيار صوت الجهاز."}), 503
+
+    payload = {
+        "model": SPEECH_MODEL,
+        "input": [{
+            "type": "user_input",
+            "content": [{
+                "type": "text",
+                "text": text.strip(),
+                "annotations": [{
+                    "type": "speech_metadata",
+                    "style": (
+                        "Read verbatim with clear articulation and natural conversational pacing. "
+                        "For Arabic, use Modern Standard Arabic with accurate vowels and natural pauses. "
+                        "Pronounce foreign words in their original language where possible."
+                    ),
+                }],
+            }],
+        }],
+        "response_format": {"type": "audio"},
+        "generation_config": {"speech_config": [{"voice": voice}]},
+    }
+    try:
+        with requests.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={"x-goog-api-key": api_key},
+            json=payload,
+            timeout=(5, 45),
+        ) as result:
+            if result.status_code == 429:
+                return jsonify({"error": "بلغ Gemini حد توليد الصوت. جرّب صوت الجهاز أو أعد المحاولة لاحقًا."}), 429
+            result.raise_for_status()
+            output = result.json()
+
+        for step in output.get("steps", []):
+            if step.get("type") != "model_output":
+                continue
+            for part in step.get("content", []):
+                if part.get("type") != "audio" or part.get("mime_type") != "audio/wav":
+                    continue
+                encoded = part.get("data", "")
+                if len(encoded) > ((MAX_SPEECH_BYTES + 2) // 3) * 4:
+                    break
+                audio = base64.b64decode(encoded, validate=True)
+                if len(audio) <= MAX_SPEECH_BYTES and audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
+                    return Response(audio, mimetype="audio/wav", headers={"Cache-Control": "no-store"})
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+        app.logger.warning("Gemini speech failed: %s", type(error).__name__)
+
+    return jsonify({"error": "تعذر توليد الصوت من Gemini. أعد المحاولة أو اختر صوت الجهاز."}), 502
+
+
 @app.route("/<path:subpath>", methods=["GET", "POST"])
 def catch_all(subpath):
     subpath_clean = subpath.strip("/").lower()
@@ -1949,6 +2703,11 @@ def catch_all(subpath):
     if "chat" in subpath_clean:
         return jsonify({"status": "active", "endpoint": "chat"})
     return render_template_string(HTML_TEMPLATE)
+
+@app.errorhandler(413)
+def handle_request_too_large(error):
+    return jsonify({"error": "حجم الطلب كبير جداً. جرّب صورة أصغر."}), 413
+
 
 @app.errorhandler(404)
 def handle_404(e):
