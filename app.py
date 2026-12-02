@@ -1404,6 +1404,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let replayLastReply = null;
     let latestSpeechContent = null;
     let preparedSpeech = null;
+    let speechQuotaRetryAt = 0;
 
     function updateSpeechControls() {
       const ready = speechSession && !speechSession.loading;
@@ -1420,20 +1421,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       discardPreparedSpeech();
     }
 
+    function releaseCloudAudio(session) {
+      session.controller.abort();
+      if (session.preparedFirst && session.preparedFirst !== preparedSpeech) {
+        session.preparedFirst.controller.abort();
+      }
+      session.audio.pause();
+      session.audio.removeAttribute("src");
+      session.audio.load();
+      if (session.url) URL.revokeObjectURL(session.url);
+      session.audio = null;
+    }
+
     function stopSpeech() {
       const session = speechSession;
       speechSession = null;
       if (session) {
-        if (session.audio) {
-          session.controller.abort();
-          if (session.preparedFirst && session.preparedFirst !== preparedSpeech) {
-            session.preparedFirst.controller.abort();
-          }
-          session.audio.pause();
-          session.audio.removeAttribute("src");
-          session.audio.load();
-          if (session.url) URL.revokeObjectURL(session.url);
-        } else {
+        if (session.audio) releaseCloudAudio(session);
+        else {
           synth.cancel();
           if (session.paused) synth.resume();
         }
@@ -1477,7 +1482,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const first = voice && cloudSpeechChunks(speechText(content))[0];
       if (first && first === preparedSpeech?.text && voice === preparedSpeech.voice) return;
       discardPreparedSpeech();
-      if (!first) return;
+      if (!first || Date.now() < speechQuotaRetryAt) return;
 
       const controller = new AbortController();
       const entry = { voice, text: first, controller };
@@ -1527,7 +1532,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           stopSpeech();
           return;
         }
-        if (cloudVoice) {
+        if (session.audio) {
           loadCloudSpeech(session, chunk, cloudVoice, chunks[session.index]);
           return;
         }
@@ -1551,7 +1556,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       session.speakNext = speakNext;
-      if (session.audio) session.audio.onended = speakNext;
+      if (session.audio) {
+        session.audio.onended = speakNext;
+        session.useDeviceVoice = () => {
+          const start = session.index - 1;
+          const remaining = splitSpeech(chunks.slice(start).join(" "), 160);
+          chunks.splice(start, chunks.length - start, ...remaining);
+          session.index = start;
+          releaseCloudAudio(session);
+          session.voiceURI = "";
+          session.loading = false;
+          speechStatus.textContent = "بلغ Gemini حد توليد الصوت. تُستكمل القراءة بصوت الجهاز.";
+          updateSpeechControls();
+          speakNext();
+        };
+      }
       speechStatus.textContent = "القراءة الصوتية قيد التشغيل";
       speakNext();
     }
@@ -1577,15 +1596,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function speechResult(text, voice, signal) {
       try {
-        const response = await fetch("/speech", {
+        if (Date.now() < speechQuotaRetryAt) {
+          return { quota: true, error: new Error("بلغ Gemini حد توليد الصوت. أعد المحاولة لاحقًا.") };
+        }
+        const response = await fetch("/chat/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, voice }),
+          body: JSON.stringify({ operation: "speech", text, voice }),
           signal
         });
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
-          throw new Error(data.error || "تعذر توليد الصوت. جرّب مرة أخرى.");
+          const error = new Error(data.error || "تعذر توليد الصوت. جرّب مرة أخرى.");
+          if (response.status === 429) {
+            speechQuotaRetryAt = Date.now() + 60_000;
+            return { quota: true, error };
+          }
+          return { error };
+        }
+        if (!response.headers.get("Content-Type")?.startsWith("audio/wav")) {
+          throw new Error("لم يُرجع الخادم ملفًا صوتيًا.");
         }
         return { audio: await response.blob() };
       } catch (error) {
@@ -1600,9 +1630,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       try {
         const queued = session.prefetched || (session.index === 1 ? session.preparedFirst?.result : null);
         session.prefetched = null;
-        const { audio, error } = await (queued || speechResult(text, voice, session.controller.signal));
-        if (error) throw error;
+        const { audio, error, quota } = await (queued || speechResult(text, voice, session.controller.signal));
         if (speechSession !== session) return;
+        if (quota && supportsDeviceSpeech) {
+          session.useDeviceVoice();
+          return;
+        }
+        if (error) throw error;
         if (session.url) URL.revokeObjectURL(session.url);
         session.url = URL.createObjectURL(audio);
         session.audio.src = session.url;
@@ -2470,6 +2504,10 @@ def chat_stream():
     if request.method == "GET":
         return jsonify({"status": "active", "endpoint": "chat_stream"})
 
+    data = request.get_json(silent=True)
+    if isinstance(data, dict) and data.get("operation") == "speech":
+        return generate_speech()
+
     client_ip = get_client_ip()
     allowed, retry_after = rate_limiter.is_allowed(client_ip)
     if not allowed:
@@ -2483,7 +2521,7 @@ def chat_stream():
             "error": "مفتاح Gemini API غير مضبوط في ملف .env."
         }), 500
 
-    contents, err_msg = validate_and_sanitize_payload(request.get_json(silent=True))
+    contents, err_msg = validate_and_sanitize_payload(data)
     if err_msg:
         return jsonify({"error": err_msg}), 400
 
